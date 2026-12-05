@@ -113,7 +113,7 @@ function createEndpointReconciler(db) {
     return matches.length - 1;
   });
 
-  function coalesceCurrent(serverId, at, mergeServices) {
+  function coalesceHistory(serverId, at, mergeServices) {
     let count = 0;
     for (const endpoint of duplicateEndpoints.all(serverId)) {
       const matches = historicalMatches.all(serverId, endpoint.host_ip,
@@ -129,7 +129,7 @@ function createEndpointReconciler(db) {
     return count;
   }
 
-  return { findReusable, coalesceCurrent };
+  return { findReusable, coalesceHistory };
 }
 
 module.exports = { createEndpointReconciler, specificOwner, endpointKey };
