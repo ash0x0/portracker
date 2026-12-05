@@ -1,7 +1,7 @@
 'use strict';
 
-// Explicit user assertion that two same-source observations are the same service.
-// A transactional merge never guesses from names or ports and never runs commands.
+// Transactional merge shared by explicit user assertions and conservative
+// endpoint reconciliation. This layer never guesses identity or runs commands.
 class RegistryMergeConflict extends Error {
   constructor(message) {
     super(message);
@@ -16,7 +16,7 @@ function createServiceMerger(db, getService) {
   const lookupMetadata = db.prepare('SELECT * FROM registry_http_metadata WHERE service_id = ?');
   const sourceLink = db.prepare('SELECT docker_service_id FROM registry_source_links WHERE system_service_id = ?');
 
-  const merge = db.transaction((targetId, sourceId, at) => {
+  const merge = db.transaction((targetId, sourceId, at, { automatic = false } = {}) => {
     if (typeof targetId !== 'string' || typeof sourceId !== 'string' ||
         !targetId || !sourceId || targetId.length > 128 || sourceId.length > 128 ||
         targetId === sourceId || !Number.isSafeInteger(at) || at < 0) {
@@ -67,6 +67,18 @@ function createServiceMerger(db, getService) {
       source.is_pinned, source.pinned_at, source.pinned_at, source.pinned_at,
       source.identity_confidence, source.identity_confidence, targetId);
 
+    // Automatic repair retains the oldest ID but needs the newest process
+    // fingerprint for active-process guards on the next scan. Do not lose
+    // stronger logical evidence if it was first collected on the newer row.
+    if (automatic) {
+      db.prepare(
+        'UPDATE registry_services SET identity_key = CASE WHEN ? >= ? ' +
+        'THEN COALESCE(?, identity_key) ELSE identity_key END, ' +
+        'logical_identity_key = COALESCE(logical_identity_key, ?) WHERE id = ?'
+      ).run(source.last_seen_at, target.last_seen_at, source.identity_key,
+        source.logical_identity_key, targetId);
+    }
+
     // Aliases are scoped by collector, server and kind. They keep both prior
     // process episodes and known logical identities resolving to the target.
     const saveAlias = db.prepare(
@@ -74,9 +86,26 @@ function createServiceMerger(db, getService) {
       'VALUES (?, ?, ?, ?, ?) ON CONFLICT(server_id, source, identity_kind, identity_key) ' +
       'DO UPDATE SET service_id = excluded.service_id'
     );
+    const lookupAlias = db.prepare(
+      'SELECT service_id FROM registry_identity_aliases ' +
+      'WHERE server_id = ? AND source = ? AND identity_kind = ? AND identity_key = ?'
+    );
+    function alias(item, kind, key) {
+      if (automatic) {
+        const prior = lookupAlias.get(item.server_id, item.source, kind, key);
+        if (prior && prior.service_id !== targetId && prior.service_id !== sourceId) {
+          throw new RegistryMergeConflict('Identity alias belongs to another saved service');
+        }
+      }
+      saveAlias.run(item.server_id, item.source, kind, key, targetId);
+    }
     for (const item of [target, source]) {
-      if (item.identity_key) saveAlias.run(item.server_id, item.source, 'process', item.identity_key, targetId);
-      if (item.logical_identity_key) {
+      if (item.identity_key && (!automatic || item.identity_confidence !== 'uncertain')) {
+        alias(item, 'process', item.identity_key);
+      }
+      // A logical key can be shared by concurrent workers. Automatic endpoint
+      // repair must not create a blanket logical alias as manual merge does.
+      if (item.logical_identity_key && !automatic) {
         saveAlias.run(item.server_id, item.source, 'logical', item.logical_identity_key, targetId);
       }
     }
@@ -86,7 +115,7 @@ function createServiceMerger(db, getService) {
       'SELECT run_key FROM registry_process_runs WHERE service_id IN (?, ?)'
     ).all(targetId, sourceId);
     for (const row of runs) {
-      saveAlias.run(target.server_id, target.source, 'process', row.run_key, targetId);
+      alias(target, 'process', row.run_key);
     }
     db.prepare(
       'INSERT INTO registry_process_runs (service_id, run_key, first_seen_at, last_seen_at) ' +
@@ -191,7 +220,7 @@ function createServiceMerger(db, getService) {
     return getService(targetId);
   });
 
-  return (targetId, sourceId, at = Date.now()) => merge(targetId, sourceId, at);
+  return (targetId, sourceId, at = Date.now(), options) => merge(targetId, sourceId, at, options);
 }
 
 module.exports = { createServiceMerger, RegistryMergeConflict };
