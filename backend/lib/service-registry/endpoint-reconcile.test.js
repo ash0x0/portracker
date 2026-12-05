@@ -232,4 +232,20 @@ describe('same-port reboot reconciliation', () => {
       expect(registry.listServices({ serverId: 'other' }).total).toBe(1);
     }));
 
+  test('generic runtime with matching logical evidence repairs history without merging future concurrent workers', () =>
+    fixture((_db, registry) => {
+      const worker = pid => ({ ...port('node', pid), provenance: {
+        kind: 'manual', uid: 1000, cwd: '/projects/app', executablePath: '/usr/bin/node',
+      } });
+      const first = registry.observe(worker(101), { at: 1000 });
+      registry.observe(worker(202), { at: 2000 });
+      expect(registry.listServices().total).toBe(2);
+      registry.reconcileSource({ source: 'system', complete: true, at: 3000, rows: [] });
+      expect(registry.listServices().total).toBe(1);
+      expect(registry.getService(first.id).runCount).toBe(2);
+      registry.reconcileSource({ source: 'system', complete: true, at: 4000,
+        rows: [worker(303), worker(404)] });
+      expect(registry.listServices({ status: 'listening' }).total).toBe(2);
+    }));
+
 });
