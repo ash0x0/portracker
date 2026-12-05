@@ -148,18 +148,88 @@ describe('same-port reboot reconciliation', () => {
     } finally { fs.rmSync(folder, { recursive: true, force: true }); }
   });
 
-  test('three plausible services on the same endpoint remain distinct when ambiguous', () =>
-    fixture((_db, registry) => {
+  test('three sequential episodes consolidate into the oldest live identity', () =>
+    fixture((db, registry) => {
       registry.reconcileSource({ source: 'system', complete: true, at: 1000,
         rows: [port('opencode', 101)] });
+      const originalId = registry.listServices().items[0].id;
+      registry.setPinned(originalId, true, 1100);
       registry.reconcileSource({ source: 'system', complete: false, at: 2000,
         rows: [port('opencode', 202)] });
+      const middleId = registry.listServices().items[0].id;
+      const notes = createRecoveryNotesStore(db);
+      notes.saveNotes(middleId, 'saved recovery', 0);
       registry.reconcileSource({ source: 'system', complete: false, at: 3000,
         rows: [port('opencode', 303)] });
+      expect(registry.listServices().total).toBe(3);
       registry.reconcileSource({ source: 'system', complete: true, at: 4000,
         rows: [port('opencode', 303)] });
+      expect(registry.listServices().total).toBe(1);
+      expect(registry.getService(originalId)).toMatchObject({
+        status: 'listening', pinned: true, runCount: 3, firstSeenAt: 1000, lastSeenAt: 4000,
+        endpoints: [{ hostPort: 4096, firstSeenAt: 1000, lastSeenAt: 4000 }],
+      });
+      expect(notes.get(originalId).text).toBe('saved recovery');
+      expect(registry.listLivePinTargets().items).toHaveLength(1);
+      registry.reconcileSource({ source: 'system', complete: true, at: 5000,
+        rows: [port('opencode', 303)] });
+      expect(registry.listServices().items.map(item => item.id)).toEqual([originalId]);
+    }));
+
+  test('repairs offline-only episodes even long after the last observation', () =>
+    fixture((_db, registry) => {
+      const first = registry.observe(port('opencode', 101), { at: 1000 });
+      registry.observe(port('opencode', 202), { at: 2000 });
+      registry.observe(port('opencode', 303), { at: 3000 });
+      registry.reconcileSource({ source: 'system', complete: false, at: 4000, rows: [] });
       expect(registry.listServices().total).toBe(3);
-      expect(registry.listServices({ status: 'listening' }).total).toBe(1);
+      const later = 365 * 86400000;
+      registry.reconcileSource({ source: 'system', complete: true, at: later, rows: [] });
+      expect(registry.listServices().total).toBe(1);
+      expect(registry.getService(first.id)).toMatchObject({
+        status: 'offline', runCount: 3, firstSeenAt: 1000, lastSeenAt: 3000,
+        endpoints: [{ hostPort: 4096, firstSeenAt: 1000, lastSeenAt: 3000 }],
+      });
+      registry.reconcileSource({ source: 'system', complete: true, at: later + 1, rows: [] });
+      expect(registry.listServices().total).toBe(1);
+    }));
+
+  test('historically simultaneous listeners remain separate after both stop', () =>
+    fixture((_db, registry) => {
+      registry.reconcileSource({ source: 'system', complete: true, at: 1000,
+        rows: [port('opencode', 101), port('opencode', 202)] });
+      registry.reconcileSource({ source: 'system', complete: true, at: 2000, rows: [] });
+      expect(registry.listServices({ status: 'offline' }).total).toBe(2);
+    }));
+
+  test('an annotation conflict rolls back the entire three-record cohort', () =>
+    fixture((db, registry) => {
+      const first = registry.observe(port('opencode', 101), { at: 1000 });
+      const middle = registry.observe(port('opencode', 202), { at: 2000 });
+      const last = registry.observe(port('opencode', 303), { at: 3000 });
+      const notes = createRecoveryNotesStore(db);
+      notes.saveNotes(first.id, 'first notes', 0);
+      notes.saveNotes(last.id, 'different notes', 0);
+      registry.setPinned(middle.id, true, 3100);
+      registry.reconcileSource({ source: 'system', complete: true, at: 4000, rows: [] });
+      expect(registry.listServices().total).toBe(3);
+      expect(registry.getService(middle.id)).toMatchObject({ pinned: true, runCount: 1 });
+      expect(registry.getService(first.id)).toMatchObject({ pinned: false, runCount: 1 });
+      expect(notes.get(first.id).text).toBe('first notes');
+      expect(notes.get(last.id).text).toBe('different notes');
+    }));
+
+  test('different logical applications and different hosts never coalesce', () =>
+    fixture((_db, registry) => {
+      const native = (pid, cwd) => ({ ...port('node', pid), provenance: {
+        kind: 'manual', uid: 1000, cwd, executablePath: '/usr/bin/node',
+      } });
+      registry.observe(native(101, '/projects/a'), { at: 1000 });
+      registry.observe(native(202, '/projects/b'), { at: 2000 });
+      registry.observe(port('opencode', 303), { at: 3000, serverId: 'other' });
+      registry.reconcileSource({ source: 'system', complete: true, at: 4000, rows: [] });
+      expect(registry.listServices().total).toBe(2);
+      expect(registry.listServices({ serverId: 'other' }).total).toBe(1);
     }));
 
 });
