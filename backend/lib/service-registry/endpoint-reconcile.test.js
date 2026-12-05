@@ -248,4 +248,12 @@ describe('same-port reboot reconciliation', () => {
       expect(registry.listServices({ status: 'listening' }).total).toBe(2);
     }));
 
+  test('synthetic port labels are not evidence of a shared application', () =>
+    fixture((_db, registry) => {
+      registry.observe(port('unknown', null), { at: 1000, startNewEpisode: true });
+      registry.observe(port('unknown', null), { at: 2000, startNewEpisode: true });
+      registry.reconcileSource({ source: 'system', complete: true, at: 3000, rows: [] });
+      expect(registry.listServices({ status: 'offline' }).total).toBe(2);
+    }));
+
 });
