@@ -14,6 +14,7 @@ function specificOwner(value) {
   if (typeof value !== 'string') return false;
   const name = value.trim().toLowerCase();
   if (name.length < 3 || name.length > 120 || GENERIC_OWNERS.has(name) ||
+      /^port [0-9]+$/.test(name) ||
       /^python[0-9.]*$/.test(name) || /^node[0-9.]*$/.test(name)) return false;
   return /^[a-z0-9][a-z0-9_. :+-]*$/.test(name);
 }
