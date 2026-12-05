@@ -583,10 +583,10 @@ function createServiceRegistry(db) {
       'UPDATE registry_services SET status = ?, updated_at = MAX(updated_at, ?) ' +
       'WHERE server_id = ? AND source = ?' + excluded
     ).run(status, at, serverId, source, ...ids);
-    // Migrate already-duplicated offline/current pairs only after a complete
-    // authoritative system snapshot; ambiguity or user conflicts leave both.
+    // Repair persisted offline-only and offline/current endpoint cohorts only
+    // after an authoritative system snapshot; ambiguity or conflicts preserve records.
     if (complete && source === 'system') {
-      endpointReconciler.coalesceCurrent(serverId, at, mergeServices);
+      endpointReconciler.coalesceHistory(serverId, at, mergeServices);
     }
 
     const outcome = complete ? 'complete' : (rows.length ? 'partial' : 'failed');
