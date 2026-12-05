@@ -1,7 +1,7 @@
 'use strict';
 
-// Port equality is weak evidence: only reattach recent, unique, same-owner
-// system endpoints on a complete snapshot. Generic runtimes are not app names.
+// Port equality is weak evidence. Require compatible identity and sequential
+// episodes on the same native endpoint; generic runtimes need logical evidence.
 const REUSE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const GENERIC_OWNERS = new Set([
   'unknown', 'node', 'nodejs', 'python', 'python2', 'python3',
@@ -55,41 +55,75 @@ function createEndpointReconciler(db) {
     return old;
   }
 
-  const current = db.prepare(
-    'SELECT DISTINCT s.id, s.server_id, s.source, s.display_name AS owner, ' +
-    's.logical_identity_key AS logical_key, e.host_ip, e.host_port, ' +
-    'e.protocol, e.internal FROM registry_services s ' +
-    'JOIN registry_endpoints e ON e.service_id = s.id ' +
-    "WHERE s.server_id = ? AND s.source = 'system' " +
-    "AND s.status = 'listening' AND s.last_seen_at = ? AND e.last_seen_at = ? " +
-    'AND e.source = s.source'
+  const duplicateEndpoints = db.prepare(
+    'SELECT e.host_ip, e.host_port, e.protocol, e.internal ' +
+    'FROM registry_endpoints e JOIN registry_services s ON s.id = e.service_id ' +
+    "WHERE s.server_id = ? AND s.source = 'system' AND e.source = s.source " +
+    "AND e.protocol = 'tcp' AND e.internal = 0 " +
+    'GROUP BY e.host_ip, e.host_port, e.protocol, e.internal HAVING COUNT(*) > 1 ' +
+    'ORDER BY e.host_ip, e.host_port, e.protocol, e.internal'
   );
-  // Consolidate one preexisting offline counterpart of a known current
-  // listener. Never collapse an ambiguous chain of reused port owners.
+  const historicalMatches = db.prepare(
+    'SELECT s.id, s.display_name, s.identity_key, s.logical_identity_key, ' +
+    's.first_seen_at, s.last_seen_at, s.status, e.last_seen_at AS endpoint_seen_at ' +
+    'FROM registry_endpoints e JOIN registry_services s ON s.id = e.service_id ' +
+    "WHERE s.server_id = ? AND s.source = 'system' AND e.source = s.source " +
+    'AND e.host_ip = ? AND e.host_port = ? AND e.protocol = ? AND e.internal = ? ' +
+    'ORDER BY s.first_seen_at, s.id'
+  );
+
+  function compatibleEpisodes(matches, at) {
+    if (matches.length < 2) return false;
+    const owner = matches[0].display_name;
+    const logicalKeys = new Set(matches.map(row => row.logical_identity_key).filter(Boolean));
+    if (logicalKeys.size > 1 ||
+        (!specificOwner(owner) && (logicalKeys.size !== 1 ||
+          matches.some(row => !row.logical_identity_key)))) return false;
+    // The full endpoint cohort must agree. An unrelated owner or a historical
+    // interval overlap is evidence of port reuse/concurrent listeners, not a
+    // license to merge a convenient subset.
+    let live = 0;
+    for (let i = 0; i < matches.length; i++) {
+      const row = matches[i];
+      if (row.display_name !== owner || row.last_seen_at > at ||
+          row.first_seen_at > row.last_seen_at ||
+          !['offline', 'listening'].includes(row.status)) return false;
+      if (row.status === 'listening' &&
+          (++live > 1 || row.endpoint_seen_at !== at || i !== matches.length - 1)) return false;
+      if (i > 0) {
+        const previous = matches[i - 1];
+        // Compare episode gaps, not the wall clock: long-offline duplicates
+        // should still be repairable years after their original observations.
+        const gap = row.first_seen_at - previous.last_seen_at;
+        if (gap <= 0 || gap > REUSE_WINDOW_MS) return false;
+      }
+    }
+    return true;
+  }
+
+  // Every cohort is atomic: a conflict must not leave a partially merged
+  // chain. Re-query each endpoint because earlier groups may have merged IDs.
+  const mergeCohort = db.transaction((matches, at, mergeServices) => {
+    const target = matches[0];
+    for (const source of matches.slice(1)) {
+      if (!mergeServices(target.id, source.id, at, { automatic: true })) {
+        throw new Error('Endpoint reconciliation lost a service inside its transaction');
+      }
+    }
+    return matches.length - 1;
+  });
+
   function coalesceCurrent(serverId, at, mergeServices) {
     let count = 0;
-    const handled = new Set();
-    for (const item of current.all(serverId, at, at)) {
-      if (handled.has(item.id) || !specificOwner(item.owner)) continue;
-      const matches = candidates({
-        serverId, source: 'system', hostIp: item.host_ip,
-        hostPort: item.host_port, protocol: item.protocol, internal: item.internal,
-      }, at);
-      if (matches.length !== 2) continue;
-      const old = matches.find(row => row.id !== item.id && row.status === 'offline');
-      if (!old || !compatible(old, {
-        owner: item.owner, logicalKey: item.logical_key,
-      }, at)) continue;
-      // The earlier row is the stable target: its pin, recovery and appearance
-      // persist, while the current process aliases and endpoint move to it.
+    for (const endpoint of duplicateEndpoints.all(serverId)) {
+      const matches = historicalMatches.all(serverId, endpoint.host_ip,
+        endpoint.host_port, endpoint.protocol, endpoint.internal);
+      if (!compatibleEpisodes(matches, at)) continue;
       try {
-        if (mergeServices(old.id, item.id, at)) {
-          handled.add(item.id);
-          count++;
-        }
+        count += mergeCohort(matches, at, mergeServices);
       } catch (error) {
         if (error.code !== 'merge_conflict') throw error;
-        // Two separately annotated entries need explicit user resolution.
+        // Conflicting user annotations/aliases require an explicit decision.
       }
     }
     return count;
