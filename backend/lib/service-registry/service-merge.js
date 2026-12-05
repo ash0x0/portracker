@@ -100,7 +100,8 @@ function createServiceMerger(db, getService) {
       saveAlias.run(item.server_id, item.source, kind, key, targetId);
     }
     for (const item of [target, source]) {
-      if (item.identity_key && (!automatic || item.identity_confidence !== 'uncertain')) {
+      // Automatic repair uses recorded process runs below, not weak owner/port keys.
+      if (item.identity_key && !automatic) {
         alias(item, 'process', item.identity_key);
       }
       // A logical key can be shared by concurrent workers. Automatic endpoint
